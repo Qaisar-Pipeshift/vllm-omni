@@ -8,7 +8,10 @@ dtype: bfloat16
 stages:
   - stage_id: 0
     max_num_seqs: 4
-    gpu_memory_utilization: 0.80
+    # GPU memory budget for L4 (24GB).  0.75 (~18.0GB usable) required after
+    # vLLM wheel rebase (vLLM 1505b3d8a1f3) which increased baseline memory.
+    # Bump to 0.80 if testing on larger GPUs (H20, A100).
+    gpu_memory_utilization: 0.75
     enforce_eager: true
     trust_remote_code: true
     enable_prefix_caching: false
