@@ -3,18 +3,25 @@
 Accepts text incrementally via WebSocket, buffers and splits at sentence
 boundaries, and generates audio per sentence using the existing TTS pipeline.
 
-Protocol:
+Protocol (one connection may carry MULTIPLE sequential turns):
     Client -> Server:
-        {"type": "session.config", ...}   # Session config (sent once first)
+        {"type": "session.config", ...}   # Start a turn (sent first, once per turn)
         {"type": "input.text", "text": "..."} # Text chunks
-        {"type": "input.done"}            # End of input
+        {"type": "input.done"}            # End of input for this turn
+        {"type": "session.close"}         # End the whole session (optional)
 
     Server -> Client:
         {"type": "audio.start", "sentence_index": 0, "sentence_text": "...", "format": "wav"}
         <binary frame: audio bytes>
         {"type": "audio.done", "sentence_index": 0}
-        {"type": "session.done", "total_sentences": N}
+        {"type": "session.done", "total_sentences": N}  # Turn done; socket stays OPEN
         {"type": "error", "message": "..."}
+
+After ``session.done`` the connection stays open and the server waits for the
+next ``session.config``. The client ends the session by sending
+``session.close`` or closing the socket; the server then performs a graceful
+WebSocket close with code 1000. Error / abnormal terminations close with a
+non-1000 code (1011) so the client can distinguish a normal end from a fault.
 """
 
 import asyncio
@@ -48,15 +55,18 @@ _MAX_INPUT_TEXT_MESSAGE_SIZE = 128 * 1024
 class OmniStreamingSpeechHandler:
     """Handles WebSocket sessions for streaming text-input TTS.
 
-    Each WebSocket connection is an independent session. Text arrives
-    incrementally, is split at sentence boundaries, and audio is generated
-    per sentence using the existing OmniOpenAIServingSpeech pipeline.
+    A WebSocket connection may carry multiple sequential turns. Each turn is
+    ``session.config`` -> ``input.text*`` -> ``input.done`` (answered with
+    ``session.done``); after a turn the socket stays open for the next
+    ``session.config``. Text is split at sentence boundaries and audio is
+    generated per sentence using the existing OmniOpenAIServingSpeech pipeline.
 
     Args:
         speech_service: The existing TTS serving instance (reused for
             validation and audio generation).
-        idle_timeout: Max seconds to wait for a message before closing.
-        config_timeout: Max seconds to wait for the initial session.config.
+        idle_timeout: Max seconds to wait for a message before closing. Also
+            used between turns while waiting for the next session.config.
+        config_timeout: Max seconds to wait for the very first session.config.
     """
 
     def __init__(
@@ -70,86 +80,113 @@ class OmniStreamingSpeechHandler:
         self._config_timeout = config_timeout
 
     async def handle_session(self, websocket: WebSocket) -> None:
-        """Main session loop for a single WebSocket connection."""
+        """Main loop for a WebSocket connection.
+
+        Handles one or more sequential turns on the same connection. After each
+        ``input.done`` the server emits ``session.done`` and keeps the socket
+        open, looping back to wait for the next ``session.config``. The session
+        ends with a graceful close (code 1000) when the client sends
+        ``session.close``, closes the socket, or goes idle past the timeout.
+        """
         await websocket.accept()
 
+        first_turn = True
         try:
-            # 1. Wait for session.config
-            config = await self._receive_config(websocket)
-            if config is None:
-                return  # Error already sent, connection closing
-
-            # Validate model if specified
-            if config.model and hasattr(self._speech_service, "_check_model"):
-                error = await self._speech_service._check_model(
-                    OpenAICreateSpeechRequest(input="ping", model=config.model)
-                )
-                if error is not None:
-                    await self._send_error(websocket, str(error))
-                    return
-
-            boundary_re = SPLIT_CLAUSE if config.split_granularity == "clause" else SPLIT_SENTENCE
-            splitter = SentenceSplitter(boundary_re=boundary_re)
-            sentence_index = 0
-
-            # 2. Receive text chunks until input.done
             while True:
-                try:
-                    raw = await asyncio.wait_for(
-                        websocket.receive_text(),
-                        timeout=self._idle_timeout,
-                    )
-                except asyncio.TimeoutError:
-                    await self._send_error(websocket, "Idle timeout: no message received")
+                # 1. Wait for the next session.config (or session.close to end).
+                #    The first turn uses the short config_timeout; later turns
+                #    use the longer idle_timeout so a live call can have natural
+                #    gaps between utterances.
+                config = await self._receive_config(
+                    websocket,
+                    timeout=self._config_timeout if first_turn else self._idle_timeout,
+                )
+                if config is None:
+                    # _receive_config already closed the socket (client sent
+                    # session.close, a timeout fired, or the config was invalid).
                     return
+                first_turn = False
 
-                if len(raw) > _MAX_INPUT_TEXT_MESSAGE_SIZE:
-                    await self._send_error(websocket, "input.text message too large")
-                    continue
+                # Validate model if specified
+                if config.model and hasattr(self._speech_service, "_check_model"):
+                    error = await self._speech_service._check_model(
+                        OpenAICreateSpeechRequest(input="ping", model=config.model)
+                    )
+                    if error is not None:
+                        await self._send_error(websocket, str(error))
+                        await websocket.close(code=1011)
+                        return
 
-                try:
-                    msg = json.loads(raw)
-                except json.JSONDecodeError:
-                    await self._send_error(websocket, "Invalid JSON message")
-                    continue
+                boundary_re = SPLIT_CLAUSE if config.split_granularity == "clause" else SPLIT_SENTENCE
+                splitter = SentenceSplitter(boundary_re=boundary_re)
+                sentence_index = 0
 
-                if not isinstance(msg, dict):
-                    await self._send_error(websocket, "WebSocket messages must be JSON objects")
-                    continue
+                # 2. Receive text chunks until input.done ends this turn.
+                turn_active = True
+                while turn_active:
+                    try:
+                        raw = await asyncio.wait_for(
+                            websocket.receive_text(),
+                            timeout=self._idle_timeout,
+                        )
+                    except asyncio.TimeoutError:
+                        await self._send_error(websocket, "Idle timeout: no message received")
+                        await websocket.close(code=1000)
+                        return
 
-                msg_type = msg.get("type")
-
-                if msg_type == "input.text":
-                    text = msg.get("text", "")
-                    if not isinstance(text, str):
-                        await self._send_error(websocket, "input.text requires a string value")
+                    if len(raw) > _MAX_INPUT_TEXT_MESSAGE_SIZE:
+                        await self._send_error(websocket, "input.text message too large")
                         continue
-                    sentences = splitter.add_text(text)
-                    for sentence in sentences:
-                        await self._generate_and_send(websocket, config, sentence, sentence_index)
-                        sentence_index += 1
 
-                elif msg_type == "input.done":
-                    # Flush remaining buffer
-                    remaining = splitter.flush()
-                    if remaining:
-                        await self._generate_and_send(websocket, config, remaining, sentence_index)
-                        sentence_index += 1
+                    try:
+                        msg = json.loads(raw)
+                    except json.JSONDecodeError:
+                        await self._send_error(websocket, "Invalid JSON message")
+                        continue
 
-                    # Send session.done
-                    await websocket.send_json(
-                        {
-                            "type": "session.done",
-                            "total_sentences": sentence_index,
-                        }
-                    )
-                    return
+                    if not isinstance(msg, dict):
+                        await self._send_error(websocket, "WebSocket messages must be JSON objects")
+                        continue
 
-                else:
-                    await self._send_error(
-                        websocket,
-                        f"Unknown message type: {msg_type}",
-                    )
+                    msg_type = msg.get("type")
+
+                    if msg_type == "input.text":
+                        text = msg.get("text", "")
+                        if not isinstance(text, str):
+                            await self._send_error(websocket, "input.text requires a string value")
+                            continue
+                        sentences = splitter.add_text(text)
+                        for sentence in sentences:
+                            await self._generate_and_send(websocket, config, sentence, sentence_index)
+                            sentence_index += 1
+
+                    elif msg_type == "input.done":
+                        # Flush remaining buffer
+                        remaining = splitter.flush()
+                        if remaining:
+                            await self._generate_and_send(websocket, config, remaining, sentence_index)
+                            sentence_index += 1
+
+                        # Send session.done and end THIS turn, but keep the
+                        # socket open for the next session.config.
+                        await websocket.send_json(
+                            {
+                                "type": "session.done",
+                                "total_sentences": sentence_index,
+                            }
+                        )
+                        turn_active = False
+
+                    elif msg_type == "session.close":
+                        # Client is done with the whole session: close cleanly.
+                        await websocket.close(code=1000)
+                        return
+
+                    else:
+                        await self._send_error(
+                            websocket,
+                            f"Unknown message type: {msg_type}",
+                        )
 
         except WebSocketDisconnect:
             logger.info("Streaming speech: client disconnected")
@@ -157,45 +194,70 @@ class OmniStreamingSpeechHandler:
             logger.exception("Streaming speech session error: %s", e)
             try:
                 await self._send_error(websocket, f"Internal error: {e}")
+                await websocket.close(code=1011)
             except Exception:
                 logger.debug("Failed to send error to streaming speech client", exc_info=True)
 
-    async def _receive_config(self, websocket: WebSocket) -> StreamingSpeechSessionConfig | None:
-        """Wait for and validate the session.config message."""
+    async def _receive_config(
+        self,
+        websocket: WebSocket,
+        timeout: float | None = None,
+    ) -> StreamingSpeechSessionConfig | None:
+        """Wait for and validate the next session.config message.
+
+        Returns the parsed config, or None if the session should end. In the
+        None case this method has already closed the socket: code 1000 for a
+        clean end (session.close or timeout), 1011 for an invalid message.
+        """
+        if timeout is None:
+            timeout = self._config_timeout
         try:
             raw = await asyncio.wait_for(
                 websocket.receive_text(),
-                timeout=self._config_timeout,
+                timeout=timeout,
             )
         except asyncio.TimeoutError:
             await self._send_error(websocket, "Timeout waiting for session.config")
+            await websocket.close(code=1000)
             return None
 
         if len(raw) > _MAX_CONFIG_MESSAGE_SIZE:
             await self._send_error(websocket, "session.config message too large")
+            await websocket.close(code=1011)
             return None
 
         try:
             msg = json.loads(raw)
         except json.JSONDecodeError:
             await self._send_error(websocket, "Invalid JSON in session.config")
+            await websocket.close(code=1011)
             return None
 
         if not isinstance(msg, dict):
             await self._send_error(websocket, "session.config must be a JSON object")
+            await websocket.close(code=1011)
             return None
 
-        if msg.get("type") != "session.config":
+        msg_type = msg.get("type")
+
+        # Allow the client to end the whole session cleanly between turns.
+        if msg_type == "session.close":
+            await websocket.close(code=1000)
+            return None
+
+        if msg_type != "session.config":
             await self._send_error(
                 websocket,
-                f"Expected session.config, got: {msg.get('type')}",
+                f"Expected session.config, got: {msg_type}",
             )
+            await websocket.close(code=1011)
             return None
 
         try:
             config = StreamingSpeechSessionConfig(**{k: v for k, v in msg.items() if k != "type"})
         except ValidationError as e:
             await self._send_error(websocket, f"Invalid session config: {e}")
+            await websocket.close(code=1011)
             return None
 
         return config
