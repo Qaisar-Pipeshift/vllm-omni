@@ -26,6 +26,7 @@ non-1000 code (1011) so the client can distinguish a normal end from a fault.
 
 import asyncio
 import json
+import os
 from contextlib import aclosing
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -45,8 +46,25 @@ from vllm_omni.entrypoints.openai.text_splitter import (
 
 logger = init_logger(__name__)
 
-_DEFAULT_IDLE_TIMEOUT = 30.0  # seconds
-_DEFAULT_CONFIG_TIMEOUT = 10.0  # seconds
+def _env_float(name: str, default: float) -> float:
+    """Read a float from the environment, falling back to default if unset/invalid."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid %s=%r; using default %.1f", name, raw, default)
+        return default
+
+
+# Timeouts (seconds). Overridable via env so they can be tuned per deployment
+# without rebuilding. Defaults preserve the original upstream behaviour, except
+# the new between-turn idle which defaults to 5 min so a live call can pause
+# between utterances without the socket being reaped.
+_DEFAULT_IDLE_TIMEOUT = _env_float("VLLM_OMNI_TTS_IDLE_TIMEOUT", 30.0)
+_DEFAULT_CONFIG_TIMEOUT = _env_float("VLLM_OMNI_TTS_CONFIG_TIMEOUT", 10.0)
+_DEFAULT_SESSION_IDLE_TIMEOUT = _env_float("VLLM_OMNI_TTS_SESSION_IDLE_TIMEOUT", 300.0)
 _PCM_SAMPLE_RATE = 24000
 _MAX_CONFIG_MESSAGE_SIZE = 4 * 1024 * 1024  # allow large ref_audio payloads
 _MAX_INPUT_TEXT_MESSAGE_SIZE = 128 * 1024
@@ -64,9 +82,15 @@ class OmniStreamingSpeechHandler:
     Args:
         speech_service: The existing TTS serving instance (reused for
             validation and audio generation).
-        idle_timeout: Max seconds to wait for a message before closing. Also
-            used between turns while waiting for the next session.config.
+        idle_timeout: Max seconds to wait for the next message *within* a turn
+            (e.g. between input.text chunks) before closing. Env override:
+            VLLM_OMNI_TTS_IDLE_TIMEOUT.
         config_timeout: Max seconds to wait for the very first session.config.
+            Env override: VLLM_OMNI_TTS_CONFIG_TIMEOUT.
+        session_idle_timeout: Max seconds to wait *between* turns for the next
+            session.config before closing. Defaults to 300s so a live call can
+            pause between utterances. Env override:
+            VLLM_OMNI_TTS_SESSION_IDLE_TIMEOUT.
     """
 
     def __init__(
@@ -74,10 +98,12 @@ class OmniStreamingSpeechHandler:
         speech_service: OmniOpenAIServingSpeech,
         idle_timeout: float = _DEFAULT_IDLE_TIMEOUT,
         config_timeout: float = _DEFAULT_CONFIG_TIMEOUT,
+        session_idle_timeout: float = _DEFAULT_SESSION_IDLE_TIMEOUT,
     ) -> None:
         self._speech_service = speech_service
         self._idle_timeout = idle_timeout
         self._config_timeout = config_timeout
+        self._session_idle_timeout = session_idle_timeout
 
     async def handle_session(self, websocket: WebSocket) -> None:
         """Main loop for a WebSocket connection.
@@ -95,11 +121,11 @@ class OmniStreamingSpeechHandler:
             while True:
                 # 1. Wait for the next session.config (or session.close to end).
                 #    The first turn uses the short config_timeout; later turns
-                #    use the longer idle_timeout so a live call can have natural
-                #    gaps between utterances.
+                #    use the longer session_idle_timeout so a live call can have
+                #    natural gaps between utterances.
                 config = await self._receive_config(
                     websocket,
-                    timeout=self._config_timeout if first_turn else self._idle_timeout,
+                    timeout=self._config_timeout if first_turn else self._session_idle_timeout,
                 )
                 if config is None:
                     # _receive_config already closed the socket (client sent
